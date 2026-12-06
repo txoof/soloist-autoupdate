@@ -37,8 +37,7 @@ _conf_unquote() {
     else
       case $c in
         "'") q=1 ;;
-        # shellcheck disable=SC1003  # literal backslash case
-        '\')
+        "\\")
           i=$((i + 1))
           out+=${s:i:1}
           ;;
