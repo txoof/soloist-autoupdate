@@ -1,0 +1,25 @@
+# soloist.conf — settings for soloist-autoupdate. Install to ~/.config/soloist/soloist.conf, mode 600.
+#
+# Format: KEY=value, one per line. Lines starting with # are comments.
+# A value may be put in single quotes (needed if it has spaces or special
+# characters). A single quote inside quotes is written '\''.
+# The file is read by a small parser, never run as a script, and there is no
+# inline comment: everything after = is the value.
+
+# Name shown in the Spotify device list. Required.
+DEVICE_NAME='Living Room'
+
+# Your Spotify API key for soloist. Required. Keep this file private (chmod 600).
+API_KEY=''
+
+# Start volume, 0 to 100. Blank = soloist's own default.
+INITIAL_VOLUME=
+
+# PipeWire node to play on. Blank = the default sink.
+PIPEWIRE_DEVICE=
+
+# Address of soloist's local control WebSocket. It has no password: keep it on 127.0.0.1.
+WS_ADDR=127.0.0.1:9878
+
+# Size of soloist's cache, in MB.
+CACHE_MB=500

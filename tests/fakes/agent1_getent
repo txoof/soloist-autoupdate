@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake getent: `getent hosts NAME`. Fails the first $FAKE_GETENT_FAILS calls
+# ("always" = never succeeds), then succeeds. Calls are counted in $FAKE_GETENT_COUNT.
+n=$(cat "${FAKE_GETENT_COUNT:?}" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$FAKE_GETENT_COUNT"
+echo "$*" >> "$FAKE_GETENT_COUNT.args"
+[ "${FAKE_GETENT_FAILS:-0}" = always ] && exit 2
+[ "$n" -le "${FAKE_GETENT_FAILS:-0}" ] && exit 2
+echo "203.0.113.5 $2"

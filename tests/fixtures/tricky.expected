@@ -1,0 +1,21 @@
+A	2
+Q	it's
+TRAIL	padded
+EMPTY	
+EMPTYQ	
+EQ	a=b
+HASH	a#b
+HASH2	a # not a comment
+COMMENTED	
+BS	a b\c
+DQ	"dq"
+SP	  keep  
+MIX	prein sidepost
+DOLLAR	$(touch x)
+TRAILBS	abc
+CR	val
+NOEOL	last
+SPACED	
+INDENT	ind
+NOPE	
+NOT	

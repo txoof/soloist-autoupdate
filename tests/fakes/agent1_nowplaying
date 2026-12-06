@@ -1,0 +1,6 @@
+#!/bin/bash
+# Fake soloist-nowplaying: prints the contents of $FAKE_NP_STATUS and exits
+# with $FAKE_NP_EXIT (default 0).
+[ "${1:-}" = "--status" ] || exit 64
+[ -n "${FAKE_NP_STATUS:-}" ] && [ -f "$FAKE_NP_STATUS" ] && cat "$FAKE_NP_STATUS"
+exit "${FAKE_NP_EXIT:-0}"

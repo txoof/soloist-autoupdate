@@ -1,0 +1,110 @@
+#!/bin/bash
+# soloist-update — decide whether soloist-fetch needs to run.
+# Adapted from hifiberry/soloist-wrapper (MIT)
+#
+# Run by soloist-update.timer (every 6 h) and soloist-update.path (expiry flag).
+# Spotify's builds expire 90 days after their build date and then exit 10.
+# Refresh well before that so devices that are off, offline, or only powered
+# on occasionally still catch the refresh before the real deadline.
+#
+# Order of decisions:
+#   no binary, config exists -> soloist-fetch (install done while offline)
+#   no binary, no config     -> nothing to do (drop a stale expiry flag)
+#   expiry flag present      -> soloist-fetch --restart-now
+#   restart-pending present  -> soloist-fetch --apply-pending
+#   version.json missing/unreadable, date in the future, or age >= threshold
+#                            -> soloist-fetch
+#   otherwise                -> fresh, nothing to do
+#
+# Thresholds: 60 days when build_date_source is "parsed" (read from the
+# binary's own --version output: a fact); 30 days for "fallback" or anything
+# else (the install date, a lower bound only: the real build may be older).
+#
+# The expiry flag ($DATA_DIR/expired) is written by start-soloist when soloist
+# exits 10. It is a SIGNAL that a refresh is needed, and this script must not
+# clear it: the commonest reason a build expires is that the device was off or
+# offline, which is exactly when the following fetch fails too. Only
+# soloist-fetch clears it, on success. soloist-update.path limits retries with
+# TriggerLimitBurst; once exceeded systemd parks the path unit as failed for
+# the rest of the boot. That is fine: the timer is independent, and an expired
+# build is by definition past both thresholds, so the timer always refetches.
+set -u
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# shellcheck source=../lib/soloist-common.sh
+. "${SCRIPT_DIR}/../lib/soloist-common.sh" || exit 5
+
+# SOLOIST_FETCH_CMD exists so the tests can substitute a recorder.
+FETCH=${SOLOIST_FETCH_CMD:-${SCRIPT_DIR}/soloist-fetch}
+BIN="${SOLOIST_BIN_DIR}/soloist"
+DATA_DIR=$SOLOIST_DATA_DIR
+VERSION_FILE="${DATA_DIR}/version.json"
+MAX_AGE_DAYS_PARSED=60
+MAX_AGE_DAYS_FALLBACK=30
+
+# The binary, not version.json, is the source of truth for "is anything
+# installed": soloist-fetch writes version.json after the binary, so an
+# interrupted fetch can leave binary-present/no-version.json.
+if [ ! -x "$BIN" ]; then
+  if [ -f "$SOLOIST_CONF" ]; then
+    # Configured but no binary: an install done while offline. Fetch now, so
+    # the timer finishes the job once the network is back.
+    log "No soloist binary at ${BIN} but a config exists; fetching it"
+    exec "$FETCH"
+  fi
+  log "No soloist binary at ${BIN} and no config; nothing installed yet, not updating"
+  # A flag with no binary and no config is stale; leaving it would re-trigger
+  # the path unit until its burst limit parks it.
+  rm -f "${DATA_DIR}/expired"
+  exit 0
+fi
+
+if [ -f "${DATA_DIR}/expired" ]; then
+  log "Expiry flag present, updating now"
+  exec "$FETCH" --restart-now
+fi
+
+if [ -f "${DATA_DIR}/restart-pending" ]; then
+  log "A restart is pending, trying to apply it"
+  exec "$FETCH" --apply-pending
+fi
+
+if [ ! -f "$VERSION_FILE" ]; then
+  log "Binary present but no version.json (interrupted install, or data dir cleared); updating to be safe"
+  exec "$FETCH"
+fi
+
+BUILD_DATE=$(json_get "$VERSION_FILE" build_date)
+BUILD_DATE_SOURCE=$(json_get "$VERSION_FILE" build_date_source)
+
+if [ -z "$BUILD_DATE" ]; then
+  log "Could not read build_date; updating to be safe"
+  exec "$FETCH"
+fi
+
+if ! AGE_DAYS=$(days_since "$BUILD_DATE"); then
+  log "Unparseable build_date '${BUILD_DATE}'; updating to be safe"
+  exec "$FETCH"
+fi
+
+if [ "$AGE_DAYS" -lt 0 ]; then
+  log "build_date '${BUILD_DATE}' is in the future (clock skew or corrupt version.json); updating to be safe"
+  exec "$FETCH"
+fi
+
+if [ "$BUILD_DATE_SOURCE" = "parsed" ]; then
+  MAX_AGE_DAYS=$MAX_AGE_DAYS_PARSED
+else
+  MAX_AGE_DAYS=$MAX_AGE_DAYS_FALLBACK
+  log "build_date_source is '${BUILD_DATE_SOURCE:-<unset>}' (not a parsed date); using the more conservative ${MAX_AGE_DAYS}-day threshold"
+fi
+
+log "Installed build is ${AGE_DAYS} days old (build_date_source: ${BUILD_DATE_SOURCE:-<unset>})"
+
+if [ "$AGE_DAYS" -ge "$MAX_AGE_DAYS" ]; then
+  log "Age ${AGE_DAYS} days >= ${MAX_AGE_DAYS}-day threshold; updating"
+  exec "$FETCH"
+fi
+
+log "Still fresh (${AGE_DAYS} days < ${MAX_AGE_DAYS}-day threshold), not updating"
+exit 0

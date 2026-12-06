@@ -1,0 +1,469 @@
+#!/bin/bash
+# soloist-fetch — download Spotify Soloist into the current user's home.
+# Adapted from hifiberry/soloist-wrapper (MIT)
+#
+# Spotify does not permit redistributing the binary, so it is never in our
+# package; it is fetched from Spotify's CDN on the user's own device. Builds
+# expire 90 days after their build date, so this also runs periodically from
+# soloist-update (timer / path unit).
+#
+# Usage: soloist-fetch [--force] [--no-restart] [--restart-now] [--apply-pending]
+#   --force          install even if the downloaded build is the one installed,
+#                    or one that was rolled back earlier (rejected-build)
+#   --no-restart     install only; never touch the service
+#   --restart-now    restart even if something is playing
+#   --apply-pending  no download: only do a deferred restart, if idle
+#
+# Exit codes (a contract with soloist-update, soloist-ctl and install.sh):
+#   0  success, or nothing to do
+#   2  unsupported CPU architecture
+#   3  no network: curl could not reach the CDN (curl exit 6 DNS / 7 connect)
+#   4  bad payload: archive did not extract / not exactly one 'soloist' file /
+#      not an ELF for this CPU / --version failed / build older than the
+#      installed one / build already 90+ days old
+#   5  local failure: cannot write the bin/data dirs, lock, refused URL, ...
+#   6  download failure: HTTP error (curl 22) or any other curl failure
+#   7  the new build failed the health check after restart (rolled back to the
+#      previous build when that was possible, see rollback())
+#  64  usage error
+set -u
+set -o pipefail
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# shellcheck source=../lib/soloist-common.sh
+. "${SCRIPT_DIR}/../lib/soloist-common.sh" || exit 5
+
+FORCE=0
+NO_RESTART=0
+RESTART_NOW=0
+APPLY_PENDING=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --force) FORCE=1 ;;
+    --no-restart) NO_RESTART=1 ;;
+    --restart-now) RESTART_NOW=1 ;;
+    --apply-pending) APPLY_PENDING=1 ;;
+    -h|--help)
+      sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      log "unknown option: $1"
+      exit 64
+      ;;
+  esac
+  shift
+done
+
+BIN_DIR=$SOLOIST_BIN_DIR
+DATA_DIR=$SOLOIST_DATA_DIR
+BIN="${BIN_DIR}/soloist"
+PREV="${BIN_DIR}/soloist.prev"
+VERSION_FILE="${DATA_DIR}/version.json"
+PREV_VERSION_FILE="${DATA_DIR}/version.prev.json"
+EXPIRED_FLAG="${DATA_DIR}/expired"
+PENDING_FLAG="${DATA_DIR}/restart-pending"
+REJECTED_FILE="${DATA_DIR}/rejected-build"
+MAX_AGE=90          # builds expire after this many days
+FORCE_RESTART_AGE=83  # running build this old: restart even while playing (7 days left)
+
+mkdir -p "$BIN_DIR" "$DATA_DIR" || {
+  log "Could not create ${BIN_DIR} or ${DATA_DIR}"
+  exit 5
+}
+
+# Serialise concurrent runs (timer, path unit, soloist-ctl, installer). A
+# blocking flock makes the second caller wait its turn rather than race the
+# first through the install/rename steps below.
+LOCK_FILE="${DATA_DIR}/.fetch.lock"
+exec 9>"$LOCK_FILE" || {
+  log "Could not open lock file ${LOCK_FILE}"
+  exit 5
+}
+flock 9 || {
+  log "Could not take lock ${LOCK_FILE}"
+  exit 5
+}
+
+# Unique per-process staging name: a leftover from a killed earlier run must
+# never be mistaken for this run's download.
+STAGING="${BIN_DIR}/soloist.new.$$"
+TMPDIR_LOCAL=$(mktemp -d) || {
+  log "Could not create a temporary directory"
+  exit 5
+}
+trap 'rm -rf "$TMPDIR_LOCAL"; rm -f "$STAGING"' EXIT
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+sc() { systemctl --user "$@"; }
+
+# Is a song playing? Errors and "cannot reach soloist" count as not playing.
+is_playing() {
+  local st
+  st=$(timeout 10 "$SOLOIST_NOWPLAYING_CMD" --status 2>/dev/null) || return 1
+  st=$(printf '%s' "$st" | tr -d '[:space:]')
+  [ "$st" = "playing" ]
+}
+
+# Age in days of the build recorded in version.prev.json (the build that is
+# running right now, whenever a restart is pending or is about to happen).
+# Prints nothing when unknown.
+running_build_age() {
+  local d
+  d=$(json_get "$PREV_VERSION_FILE" build_date)
+  [ -n "$d" ] || return 0
+  days_since "$d" || true
+}
+
+# Restart the service and check it stays up. Rolls back on failure (exit 7).
+restart_with_health_check() {
+  local n1 state n2
+  # reset-failed first: restart on a unit still inside its start-limit window
+  # would be refused. See the comment above decide_restart.
+  sc reset-failed soloist 2>/dev/null || true
+  if ! sc restart soloist; then
+    log "WARNING: 'systemctl --user restart soloist' failed"
+  fi
+  # Baseline taken right after the restart: a manual restart resets systemd's
+  # NRestarts counter, so comparing with the value from before would be wrong.
+  n1=$(restart_count)
+  sleep "$SOLOIST_HEALTH_WAIT"
+  state=$(service_state)
+  n2=$(restart_count)
+  if [ "$state" = "active" ] && [ "$n1" = "$n2" ]; then
+    log "soloist is running (health check passed)"
+    return 0
+  fi
+  log "ERROR: soloist is not healthy after restart (state=${state:-unknown}, restarts ${n1:-?} -> ${n2:-?})"
+  rollback
+}
+
+service_state() {
+  sc show soloist -p ActiveState -p NRestarts 2>/dev/null | sed -n 's/^ActiveState=//p' | head -n 1
+}
+restart_count() {
+  sc show soloist -p ActiveState -p NRestarts 2>/dev/null | sed -n 's/^NRestarts=//p' | head -n 1
+}
+
+# Put soloist.prev back. Always exits 7; the log says whether it worked.
+rollback() {
+  local pd age rejected
+  if [ ! -x "$PREV" ]; then
+    log "ERROR: no previous build to roll back to; leaving the new build in place"
+    exit 7
+  fi
+  pd=$(json_get "$PREV_VERSION_FILE" build_date)
+  if [ -z "$pd" ]; then
+    pd=$(build_date_from_version "$("$PREV" --version 2>&1 | head -n 1)")
+  fi
+  if [ -n "$pd" ] && age=$(days_since "$pd") && [ "$age" -ge "$MAX_AGE" ]; then
+    log "ERROR: previous build is ${age} days old (expired); not rolling back to it"
+    exit 7
+  fi
+  log "ERROR: ROLLING BACK to the previous soloist build"
+  rejected=$(json_get "$VERSION_FILE" version)
+  if install -m 755 "$PREV" "$STAGING" && mv -f "$STAGING" "$BIN"; then
+    if [ -f "$PREV_VERSION_FILE" ]; then
+      cp -f "$PREV_VERSION_FILE" "${VERSION_FILE}.tmp.$$" && mv -f "${VERSION_FILE}.tmp.$$" "$VERSION_FILE"
+    fi
+    # Remember the build that failed, so the next fetch does not install the
+    # same one again and fail the same way (see the check before swap-in).
+    if [ -n "$rejected" ]; then
+      printf '%s\n' "$rejected" > "$REJECTED_FILE" || log "WARNING: could not write ${REJECTED_FILE}"
+    fi
+    sc reset-failed soloist 2>/dev/null || true
+    sc restart soloist || log "ERROR: restart after rollback failed"
+    log "ERROR: rolled back; the new build did not start. Check: journalctl --user -u soloist"
+  else
+    log "ERROR: could not restore ${PREV}"
+  fi
+  exit 7
+}
+
+# Decide whether to restart now, and do it.
+#
+# Why "active, or enabled": checking only is-active misses the case this
+# script exists for. A device off for months boots, soloist exits 10
+# (expired) and the unit ends up FAILED, not active. Restarting only when
+# active would leave the player dead. So restart when the unit is active, or
+# when the user has enabled it (then it is failed or sat down quietly because
+# nothing was installed yet). A unit that is neither is left alone.
+#
+# Playing: a routine update must not cut a song off. If the unit is active,
+# the player says "playing", and the running build still has more than 7 days
+# to live, only leave the restart-pending flag; soloist-update retries.
+decide_restart() {
+  local age
+  if sc is-active --quiet soloist 2>/dev/null; then
+    if [ "$RESTART_NOW" -eq 0 ] && is_playing; then
+      age=$(running_build_age)
+      if [ -z "$age" ] || [ "$age" -lt "$FORCE_RESTART_AGE" ]; then
+        touch "$PENDING_FLAG"
+        log "Something is playing; restart deferred (restart-pending set)"
+        return 0
+      fi
+      log "Running build is ${age} days old; restarting even though something is playing"
+    fi
+  elif ! sc is-enabled --quiet soloist 2>/dev/null; then
+    rm -f "$PENDING_FLAG"
+    log "soloist service is neither running nor enabled; not restarting (new build is used at next start)"
+    return 0
+  fi
+  rm -f "$PENDING_FLAG"
+  restart_with_health_check
+}
+
+# ---------------------------------------------------------------------------
+# --apply-pending: no download
+# ---------------------------------------------------------------------------
+if [ "$APPLY_PENDING" -eq 1 ]; then
+  if [ ! -f "$PENDING_FLAG" ]; then
+    log "No restart pending"
+    exit 0
+  fi
+  if [ ! -x "$BIN" ]; then
+    rm -f "$PENDING_FLAG"
+    exit 0
+  fi
+  if [ "$NO_RESTART" -eq 1 ]; then
+    exit 0
+  fi
+  decide_restart
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# download
+# ---------------------------------------------------------------------------
+ARCH=$(arch_name) || exit 2
+
+# HTTPS only. file:// exists purely so the test suite can run without a
+# network, and only when SOLOIST_TEST_MODE=1.
+BASE_URL=${SOLOIST_BASE_URL%/}
+case $BASE_URL in
+  https://*) PROTO='=https' ;;
+  file://*)
+    if [ "${SOLOIST_TEST_MODE:-}" = "1" ]; then
+      PROTO='=file'
+    else
+      log "Refusing non-HTTPS download URL (file:// only allowed in test mode)"
+      exit 5
+    fi
+    ;;
+  *)
+    log "Refusing non-HTTPS download URL"
+    exit 5
+    ;;
+esac
+
+# Wait for the network. Right after boot the path unit can fire before DNS
+# works; failing at once would use up its 3 tries in a second. Check that the
+# host resolves, retrying for up to SOLOIST_NET_WAIT seconds (default 60).
+# Still unreachable after that: exit 3, same as a curl DNS/connect failure.
+# (SOLOIST_NET_STEP, the pause between checks, exists for the tests.)
+if [ "$PROTO" = "=https" ] && command -v getent >/dev/null 2>&1; then
+  NET_HOST=${BASE_URL#https://}
+  NET_HOST=${NET_HOST%%/*}
+  NET_HOST=${NET_HOST%%:*}
+  NET_WAIT=${SOLOIST_NET_WAIT:-60}
+  NET_STEP=${SOLOIST_NET_STEP:-5}
+  NET_WAITED=0
+  until getent hosts "$NET_HOST" >/dev/null 2>&1; do
+    if [ "$NET_WAITED" -ge "$NET_WAIT" ]; then
+      log "Could not resolve ${NET_HOST} after ${NET_WAITED} s; no network"
+      exit 3
+    fi
+    [ "$NET_WAITED" -eq 0 ] && log "Waiting for the network (cannot resolve ${NET_HOST} yet)..."
+    sleep "$NET_STEP"
+    NET_WAITED=$((NET_WAITED + NET_STEP))
+  done
+fi
+
+log "Downloading Soloist for ${ARCH}..."
+curl --proto "$PROTO" --tlsv1.2 --fail --location --silent --show-error \
+     --max-time 300 --retry 5 --retry-delay 5 --retry-connrefused \
+     -o "${TMPDIR_LOCAL}/soloist.tar.gz" \
+     "${BASE_URL}/soloist_release_${ARCH}.tar.gz"
+CURL_STATUS=$?
+if [ "$CURL_STATUS" -ne 0 ]; then
+  case $CURL_STATUS in
+    6|7)
+      log "Could not reach Spotify's CDN (curl exit ${CURL_STATUS}: DNS/connect failure)"
+      exit 3
+      ;;
+    22)
+      log "Spotify's CDN returned an HTTP error (curl exit ${CURL_STATUS})"
+      exit 6
+      ;;
+    *)
+      log "Download failed (curl exit ${CURL_STATUS})"
+      exit 6
+      ;;
+  esac
+fi
+
+EXTRACT_DIR="${TMPDIR_LOCAL}/x"
+mkdir "$EXTRACT_DIR" || exit 5
+if ! tar -xzf "${TMPDIR_LOCAL}/soloist.tar.gz" -C "$EXTRACT_DIR"; then
+  log "Archive could not be extracted"
+  exit 4
+fi
+
+# Exactly one regular file called 'soloist'. Zero or several is not an archive
+# we understand; do not guess which one is right.
+COUNT=$(find "$EXTRACT_DIR" -type f -name soloist | wc -l)
+if [ "$COUNT" -ne 1 ]; then
+  log "Archive must contain exactly one 'soloist' file, found ${COUNT}"
+  exit 4
+fi
+CANDIDATE=$(find "$EXTRACT_DIR" -type f -name soloist -print -quit)
+chmod 755 "$CANDIDATE"
+
+# Spotify publishes no checksums. Two checks are possible: the file is an ELF
+# for this CPU, and it runs. (The ELF check is skipped only in test mode, where
+# the "binary" is a shell script.)
+if [ "${SOLOIST_TEST_MODE:-}" != "1" ] && ! elf_ok "$CANDIDATE"; then
+  log "Downloaded file is not an ELF executable for this CPU ($(uname -m))"
+  exit 4
+fi
+if ! VERSION_OUTPUT=$(timeout 20 "$CANDIDATE" --version 2>&1); then
+  log "Downloaded binary does not run: ${VERSION_OUTPUT}"
+  exit 4
+fi
+
+# --version prints e.g.
+#   soloist 2.0.0.5 build 1787148122 (20260819) (gb24005ef46) (linux/aarch64)
+# If no date can be found, use today. That is a guess, not a fact, so it is
+# recorded in version.json as build_date_source "fallback" and soloist-update
+# then refreshes on a shorter schedule.
+VERSION=$(printf '%s\n' "$VERSION_OUTPUT" | head -n 1 | tr -d '"\\')
+BUILD_DATE=$(build_date_from_version "$VERSION_OUTPUT")
+if [ -n "$BUILD_DATE" ]; then
+  BUILD_DATE_SOURCE="parsed"
+else
+  BUILD_DATE=$(date -u +%Y-%m-%d)
+  BUILD_DATE_SOURCE="fallback"
+  log "WARNING: could not parse a build date from --version output; using today (${BUILD_DATE}) as a lower bound"
+fi
+
+# What is installed now?
+INST_VERSION=$(json_get "$VERSION_FILE" version)
+INST_DATE=$(json_get "$VERSION_FILE" build_date)
+INST_SOURCE=$(json_get "$VERSION_FILE" build_date_source)
+if [ -z "$INST_VERSION" ] && [ -x "$BIN" ]; then
+  INST_VERSION=$("$BIN" --version 2>/dev/null | head -n 1 | tr -d '"\\')
+fi
+
+# Older than what we already have: refuse (a stale mirror or a replayed
+# download must not downgrade us). Only meaningful when both dates are real
+# parsed dates; a "fallback" date is just the install day.
+if [ "$BUILD_DATE_SOURCE" = "parsed" ] && [ "$INST_SOURCE" = "parsed" ] \
+   && [ -n "$INST_DATE" ] && [[ $BUILD_DATE < $INST_DATE ]]; then
+  log "Downloaded build (${BUILD_DATE}) is older than the installed one (${INST_DATE}); not installing"
+  exit 4
+fi
+
+AGE=$(days_since "$BUILD_DATE") || AGE=0
+if [ "$AGE" -ge "$MAX_AGE" ]; then
+  log "Downloaded build is ${AGE} days old (>= ${MAX_AGE}); it would be expired already"
+  exit 4
+fi
+
+# A build that was rolled back (failed its health check) is not installed
+# again unless --force. Any other build clears the record.
+if [ -f "$REJECTED_FILE" ]; then
+  REJECTED=$(head -n 1 "$REJECTED_FILE")
+  if [ "$REJECTED" = "$VERSION" ]; then
+    if [ "$FORCE" -eq 0 ]; then
+      log "This build (${VERSION}) failed its health check earlier and was rolled back; not installing it again (use --force to override)"
+      exit 0
+    fi
+  else
+    rm -f "$REJECTED_FILE"
+  fi
+fi
+
+if [ "$FORCE" -eq 0 ] && [ -n "$INST_VERSION" ] && [ "$INST_VERSION" = "$VERSION" ]; then
+  # Same build. Normally nothing to do. But if the expiry flag is set or the
+  # caller asked for --restart-now, the service needs a restart (it may be
+  # failed after exit 10, or running an old copy of this build): clear the
+  # flag and take the normal restart path with its health check.
+  if [ -f "$EXPIRED_FLAG" ] || [ "$RESTART_NOW" -eq 1 ]; then
+    log "Already have this build (${VERSION}), but a restart was requested; restarting"
+    rm -f "$EXPIRED_FLAG"
+    if [ "$NO_RESTART" -eq 1 ]; then
+      exit 0
+    fi
+    decide_restart
+    exit 0
+  fi
+  log "Already have this build (${VERSION}); nothing to do"
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# swap in
+# ---------------------------------------------------------------------------
+# Keep the build that was installed as soloist.prev for rollback. Exception:
+# if a restart is still pending AND the service is running, the installed file
+# is not the running build (the running one is already in .prev), so leave
+# .prev alone. A stale restart-pending flag (service not running, e.g. after
+# a reboot) does not count: then the file on disk is the newest "good" build.
+if [ -x "$BIN" ]; then
+  if ! { [ -f "$PENDING_FLAG" ] && sc is-active --quiet soloist 2>/dev/null; }; then
+    if ! cp -p "$BIN" "${PREV}.tmp.$$" || ! mv -f "${PREV}.tmp.$$" "$PREV"; then
+      rm -f "${PREV}.tmp.$$"
+      log "Could not keep the previous build as ${PREV}"
+      exit 5
+    fi
+    if [ -f "$VERSION_FILE" ]; then
+      cp -p "$VERSION_FILE" "$PREV_VERSION_FILE" || exit 5
+    else
+      rm -f "$PREV_VERSION_FILE"
+    fi
+  fi
+else
+  # first install: a leftover .prev from an earlier install must not be used
+  rm -f "$PREV" "$PREV_VERSION_FILE"
+fi
+
+if ! install -m 755 "$CANDIDATE" "$STAGING"; then
+  log "Could not install binary to ${STAGING}"
+  exit 5
+fi
+if ! mv -f "$STAGING" "$BIN"; then
+  log "Could not move ${STAGING} into place at ${BIN}"
+  exit 5
+fi
+
+cat > "${VERSION_FILE}.tmp.$$" <<EOF
+{
+  "version": "${VERSION}",
+  "build_date": "${BUILD_DATE}",
+  "build_date_source": "${BUILD_DATE_SOURCE}",
+  "installed_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "arch": "${ARCH}"
+}
+EOF
+if ! mv -f "${VERSION_FILE}.tmp.$$" "$VERSION_FILE"; then
+  rm -f "${VERSION_FILE}.tmp.$$"
+  log "Could not write ${VERSION_FILE}"
+  exit 5
+fi
+log "Installed ${BIN} (${VERSION}, built ${BUILD_DATE})"
+rm -f "$REJECTED_FILE"
+
+# The expiry flag is cleared here, on SUCCESS only. soloist-update must not
+# clear it earlier: a build usually expires because the device was off or
+# offline, which is exactly when the fetch fails too, and a cleared flag
+# would stop soloist-update.path from ever firing again.
+rm -f "$EXPIRED_FLAG"
+
+if [ "$NO_RESTART" -eq 1 ]; then
+  exit 0
+fi
+decide_restart
+exit 0

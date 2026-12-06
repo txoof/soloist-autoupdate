@@ -1,0 +1,126 @@
+#!/bin/bash
+# start-soloist — launch Spotify Soloist from its systemd *user* service.
+# Adapted from hifiberry/soloist-wrapper (MIT)
+#
+# Settings come from the config file (parsed, never sourced). The API key is
+# read into a shell variable and handed straight to soloist on its command
+# line (soloist has no other way to take it); it is never printed or logged.
+#
+# A missing config value or missing binary is not an error: exit 0 so an
+# unconfigured device sits quietly instead of restart-looping.
+#
+# soloist runs as a CHILD (not exec) so that exit code 10 (build expired) can
+# be turned into the $DATA/expired flag that soloist-update.path watches.
+# Write the flag only the first time: systemd's PathExists= re-triggers on
+# every touch, and a tight touch-on-every-restart would burn through the path
+# unit's TriggerLimitBurst within seconds. Only soloist-fetch clears the flag.
+set -u
+
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# shellcheck source=../lib/soloist-common.sh
+. "${SCRIPT_DIR}/../lib/soloist-common.sh" || exit 1
+
+BIN="${SOLOIST_BIN_DIR}/soloist"
+DATA_DIR=$SOLOIST_DATA_DIR
+CACHE_DIR=$SOLOIST_CACHE_DIR
+
+if [ ! -x "$BIN" ]; then
+  log "Soloist is not installed yet (no ${BIN}). Run soloist-fetch."
+  exit 0
+fi
+
+NAME=$(conf_get DEVICE_NAME)
+API_KEY=$(conf_get API_KEY)
+if [ -z "$NAME" ] || [ -z "$API_KEY" ]; then
+  log "Not configured: DEVICE_NAME and API_KEY must be set in ${SOLOIST_CONF}"
+  exit 0
+fi
+
+CACHE_MB=$(conf_get CACHE_MB 500)
+WS_ADDR=$(conf_get WS_ADDR 127.0.0.1:9878)
+INITIAL_VOLUME=$(conf_get INITIAL_VOLUME)
+PW_DEVICE=$(conf_get PIPEWIRE_DEVICE)
+
+# Validate settings. A bad value is replaced by a safe one, with a warning.
+# CACHE_MB: 0 (no cache) or at least 100.
+case $CACHE_MB in
+  ''|*[!0-9]*)
+    log "WARNING: CACHE_MB is not a number; using 500"
+    CACHE_MB=500
+    ;;
+  *)
+    if [ "${#CACHE_MB}" -le 9 ] && [ "$((10#$CACHE_MB))" -ne 0 ] && [ "$((10#$CACHE_MB))" -lt 100 ]; then
+      log "WARNING: CACHE_MB must be 0 or at least 100; using 500"
+      CACHE_MB=500
+    fi
+    ;;
+esac
+# WS_ADDR: the WebSocket has no password, so only a local address is allowed.
+WS_HOST=${WS_ADDR%:*}
+WS_HOST=${WS_HOST#[}
+WS_HOST=${WS_HOST%]}
+case $WS_ADDR in *:*) ;; *) WS_HOST=invalid ;; esac
+case $WS_HOST in
+  127.0.0.1|::1|localhost) ;;
+  *)
+    log "WARNING: WS_ADDR host must be 127.0.0.1, ::1 or localhost (the WebSocket has no password); using 127.0.0.1:9878"
+    WS_ADDR=127.0.0.1:9878
+    ;;
+esac
+
+ARGS=(-n "$NAME" -k "$API_KEY" -D "$DATA_DIR" -C "$CACHE_DIR" -z "$CACHE_MB" -w "$WS_ADDR")
+# INITIAL_VOLUME: integer 0-100, else omitted.
+if [ -n "$INITIAL_VOLUME" ]; then
+  case $INITIAL_VOLUME in
+    *[!0-9]*) log "WARNING: INITIAL_VOLUME is not a whole number 0-100; ignoring it" ;;
+    *)
+      if [ "${#INITIAL_VOLUME}" -le 3 ] && [ "$((10#$INITIAL_VOLUME))" -le 100 ]; then
+        ARGS+=(-i "$((10#$INITIAL_VOLUME))")
+      else
+        log "WARNING: INITIAL_VOLUME must be 0-100; ignoring it"
+      fi
+      ;;
+  esac
+fi
+if [ -n "$PW_DEVICE" ]; then
+  ARGS+=(-d "$PW_DEVICE")
+fi
+
+mkdir -p "$DATA_DIR" "$CACHE_DIR" || {
+  log "Could not create ${DATA_DIR} or ${CACHE_DIR}"
+  exit 1
+}
+
+CHILD=""
+forward() {
+  if [ -n "$CHILD" ]; then
+    kill -TERM "$CHILD" 2>/dev/null
+  fi
+}
+trap forward TERM INT
+
+# The binary on disk is now the one that runs, so a deferred restart (set by
+# soloist-fetch while something was playing) is no longer pending.
+rm -f "${DATA_DIR}/restart-pending"
+
+log "Starting Soloist as \"${NAME}\""
+"$BIN" "${ARGS[@]}" &
+CHILD=$!
+wait "$CHILD"
+RC=$?
+# A trapped signal makes wait return early (status > 128) while the child is
+# still shutting down: keep waiting until it is really gone.
+while kill -0 "$CHILD" 2>/dev/null; do
+  wait "$CHILD"
+  RC=$?
+done
+
+if [ "$RC" -eq 10 ]; then
+  if [ ! -f "${DATA_DIR}/expired" ]; then
+    log "Soloist build has expired; requesting an update"
+    touch "${DATA_DIR}/expired"
+  else
+    log "Soloist build has expired (flag already set; not re-touching)"
+  fi
+fi
+exit "$RC"

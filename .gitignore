@@ -1,0 +1,11 @@
+# local work files
+*.swp
+*~
+__pycache__/
+*.pyc
+# never commit a downloaded soloist build or a real config
+soloist
+soloist.prev
+*.tar.gz
+soloist.conf
+.env

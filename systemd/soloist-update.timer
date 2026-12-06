@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic check for an expiring Spotify Soloist build
+
+[Timer]
+OnBootSec=10min
+# Every 6 hours: also retries a restart that was put off because music was playing.
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

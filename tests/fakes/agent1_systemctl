@@ -1,0 +1,41 @@
+#!/bin/bash
+# Fake `systemctl --user` for the tests. State lives in $FAKE_SC_DIR:
+#   state            active | inactive | failed
+#   enabled          file exists = enabled
+#   nrestarts        number
+#   restart_results  one line per `restart` call, consumed in order:
+#                    active | failed | crashloop (default: active)
+#   calls.log        every invocation, one line
+D=${FAKE_SC_DIR:?FAKE_SC_DIR not set}
+echo "$*" >> "$D/calls.log"
+[ "${1:-}" = "--user" ] && shift
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+state=$(cat "$D/state" 2>/dev/null || echo inactive)
+case $cmd in
+  is-active) [ "$state" = active ] ;;
+  is-failed) [ "$state" = failed ] ;;
+  is-enabled) [ -f "$D/enabled" ] ;;
+  reset-failed) [ "$state" = failed ] && echo inactive > "$D/state"; exit 0 ;;
+  restart)
+    echo restart >> "$D/restarts.log"
+    res=active
+    if [ -s "$D/restart_results" ]; then
+      res=$(head -n 1 "$D/restart_results")
+      tail -n +2 "$D/restart_results" > "$D/restart_results.new"
+      mv "$D/restart_results.new" "$D/restart_results"
+    fi
+    case $res in
+      crashloop) echo active > "$D/state"; : > "$D/crashloop" ;;
+      *) echo "$res" > "$D/state"; rm -f "$D/crashloop" ;;
+    esac
+    exit 0
+    ;;
+  show)
+    n=$(cat "$D/nrestarts" 2>/dev/null || echo 0)
+    if [ -f "$D/crashloop" ]; then n=$((n + 1)); echo "$n" > "$D/nrestarts"; fi
+    echo "ActiveState=$(cat "$D/state")"
+    echo "NRestarts=$n"
+    ;;
+  *) exit 0 ;;
+esac

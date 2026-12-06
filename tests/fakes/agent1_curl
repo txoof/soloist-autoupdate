@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake curl: records its arguments, copies $FAKE_CURL_FILE to the -o target.
+echo "$*" > "${FAKE_CURL_ARGS:?}"
+out=""
+while [ $# -gt 0 ]; do
+  case $1 in -o) out=$2; shift ;; esac
+  shift
+done
+[ -n "$out" ] && [ -f "${FAKE_CURL_FILE:-/nonexistent}" ] || exit "${FAKE_CURL_EXIT:-22}"
+cp "$FAKE_CURL_FILE" "$out"

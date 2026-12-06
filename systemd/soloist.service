@@ -1,0 +1,24 @@
+[Unit]
+Description=Spotify Soloist (Spotify Connect player)
+Wants=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service
+# No network-online.target here: it does nothing in the user manager (it is a
+# system unit the user manager cannot order against). A start before the
+# network is up is covered by Restart=on-failure below.
+# Only one Spotify Connect endpoint may be advertised at a time.
+Conflicts=librespot.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/soloist-autoupdate/bin/start-soloist
+Restart=on-failure
+RestartSec=5
+# Exit 10 means the build has expired. Restarting it would only loop;
+# start-soloist writes the expiry flag and soloist-update.path fetches a
+# new build, whose restart brings the service back.
+RestartPreventExitStatus=10
+# 143 = killed by SIGTERM (systemctl stop/restart): a normal stop, not a failure.
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

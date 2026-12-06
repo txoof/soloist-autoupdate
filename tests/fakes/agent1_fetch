@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake soloist-fetch for the soloist-update tests: records its arguments.
+echo "fetch $*" >> "${FAKE_FETCH_LOG:?}"
+exit "${FAKE_FETCH_EXIT:-0}"

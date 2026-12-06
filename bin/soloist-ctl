@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# soloist-ctl: small helper for the soloist user service.
+set -u
+SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
+# shellcheck source=../lib/soloist-common.sh
+source "$SCRIPT_DIR/../lib/soloist-common.sh"
+
+usage() {
+  cat <<'USAGE'
+usage: soloist-ctl <command>
+  status            service state, version, build age, pending flags, now playing
+  update [--force]  check for / install a new soloist build (runs soloist-fetch)
+  pair              stop the service, run soloist in pairing mode, start the service again
+  logs [ARGS]       follow the service log (journalctl --user -u soloist -f)
+  restart           restart the service
+  version           print the installed soloist version
+  help              show this text
+USAGE
+}
+
+soloist_bin() { printf '%s/soloist' "${SOLOIST_BIN_DIR:-$HOME/.local/bin}"; }
+
+cmd_version() {
+  local bin
+  bin=$(soloist_bin)
+  if [ ! -x "$bin" ]; then
+    echo "soloist is not installed ($bin missing)" >&2
+    return 1
+  fi
+  "$bin" --version
+}
+
+cmd_status() {
+  local bin state ver date days left flag np
+  bin=$(soloist_bin)
+  state=$(systemctl --user is-active soloist 2>/dev/null) || true
+  echo "service:     ${state:-unknown}"
+  if [ -x "$bin" ]; then
+    ver=$("$bin" --version 2>/dev/null | head -n 1) || ver=""
+    echo "version:     ${ver:-unknown}"
+    date=$(build_date_from_version "$ver")
+    if [ -n "$date" ]; then
+      days=$(days_since "$date")
+      left=$((90 - days))
+      echo "build date:  $date ($days days old, about $left days left before it expires)"
+    else
+      echo "build date:  unknown"
+    fi
+  else
+    echo "version:     not installed ($bin missing)"
+  fi
+  for flag in expired restart-pending; do
+    if [ -e "${SOLOIST_DATA_DIR:-$HOME/.local/share/soloist}/$flag" ]; then
+      echo "flag:        $flag is set"
+    fi
+  done
+  np="${SOLOIST_NOWPLAYING_CMD:-$SCRIPT_DIR/soloist-nowplaying}"
+  if np=$("$np" 2>/dev/null); then
+    echo "now playing: $np"
+  else
+    echo "now playing: not available"
+  fi
+}
+
+cmd_update() {
+  local force=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --force) force=(--force) ;;
+      *) echo "soloist-ctl update: unknown option: $1" >&2; return 2 ;;
+    esac
+    shift
+  done
+  "$SCRIPT_DIR/soloist-fetch" ${force[@]+"${force[@]}"}
+}
+
+cmd_pair() {
+  local bin name key
+  bin=$(soloist_bin)
+  [ -x "$bin" ] || { echo "soloist is not installed ($bin missing)" >&2; return 1; }
+  name=$(conf_get DEVICE_NAME)
+  key=$(conf_get API_KEY)
+  if [ -z "$name" ] || [ -z "$key" ]; then
+    echo "DEVICE_NAME or API_KEY missing in config" >&2
+    return 1
+  fi
+  echo "Stopping the soloist service for pairing..."
+  systemctl --user stop soloist
+  local rc=0
+  # The key goes only on soloist's command line (it has no other way to receive it). Never printed here.
+  "$bin" -n "$name" -k "$key" -D "${SOLOIST_DATA_DIR:-$HOME/.local/share/soloist}" \
+    -C "${SOLOIST_CACHE_DIR:-$HOME/.cache/soloist}" -p || rc=$?
+  echo "Starting the soloist service again..."
+  systemctl --user reset-failed soloist 2>/dev/null || true
+  systemctl --user start soloist || rc=$?
+  return "$rc"
+}
+
+cmd_logs() { exec journalctl --user -u soloist -f "$@"; }
+
+cmd_restart() {
+  systemctl --user reset-failed soloist 2>/dev/null || true
+  systemctl --user restart soloist
+}
+
+sub=${1:-help}
+[ $# -gt 0 ] && shift
+case $sub in
+  status) cmd_status "$@" ;;
+  update) cmd_update "$@" ;;
+  pair) cmd_pair "$@" ;;
+  logs) cmd_logs "$@" ;;
+  restart) cmd_restart "$@" ;;
+  version) cmd_version "$@" ;;
+  help|-h|--help) usage ;;
+  *) echo "soloist-ctl: unknown command: $sub" >&2; usage >&2; exit 2 ;;
+esac

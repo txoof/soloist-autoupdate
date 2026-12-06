@@ -1,0 +1,15 @@
+[Unit]
+Description=Squeezelite (Logitech Media Server player) via PipeWire
+# No network-online.target: it does nothing in the user manager.
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+# Same player name as the old system service (/etc/default/squeezelite: hostname -s).
+# Output "pipewire" is the ALSA device provided by the pipewire-alsa package.
+ExecStart=/bin/sh -c 'exec /usr/bin/squeezelite -n "$(hostname -s)" -o pipewire'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

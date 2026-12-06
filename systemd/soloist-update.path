@@ -1,0 +1,22 @@
+[Unit]
+Description=React to an expired Spotify Soloist build
+
+[Path]
+PathExists=%h/.local/share/soloist/expired
+Unit=soloist-update.service
+# soloist-fetch only clears the flag after a SUCCESSFUL refresh, so a failed
+# refresh leaves it in place and PathExists= fires again as soon as the
+# oneshot exits. Without a limit that is a tight loop.
+#
+# TriggerLimitIntervalSec=/TriggerLimitBurst= is not a bounded retry: once the
+# burst is exceeded within the interval, systemd puts THIS unit in a permanent
+# "failed" state and it stops watching the flag until
+# `systemctl --user reset-failed soloist-update.path` or a reboot.
+# That is acceptable: soloist-update.timer is independent, and an expired
+# build is past every refresh threshold, so the next timer run refetches.
+# This unit only recovers faster than the timer when the failure was brief.
+TriggerLimitIntervalSec=1h
+TriggerLimitBurst=3
+
+[Install]
+WantedBy=default.target
