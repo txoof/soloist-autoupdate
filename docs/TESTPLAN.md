@@ -97,3 +97,13 @@ systemctl --user disable --now squeezelite pipewire pipewire-pulse wireplumber
   `soloist-nowplaying` work. Config mode 600.
 - Still to test for real: forced update (`soloist-ctl update --force`), rollback with a broken build,
   reboot (services start without login).
+- Migration via `curl ... | bash` (2026-12-06): old ~/.local/share/soloist-pi removed, units and links point to
+  ~/.local/share/soloist-autoupdate, all services active, settings kept.
+- Rollback test (2026-12-06): fake broken build (reports 9.9.9.9, exits 1) served via file:// with SOLOIST_TEST_MODE=1,
+  `soloist-fetch --force --restart-now`. Result: installed, restart, health check saw restarts 0 -> 5, rolled back to
+  2.0.0.5 (20261204), exit 7, rejected-build written. Service active afterwards. ~35 s total. Test files removed.
+- Reboot test (2026-12-06): `sudo reboot`, no login. Spotify and squeezelite both appeared and played (user check).
+  After boot: linger on; pipewire, wireplumber, soloist, soloist-update.timer/.path, squeezelite active;
+  soloist NRestarts=0; DAC at 44.1 kHz; Digital mixer kept at 80%.
+- All planned real tests done. Remaining: calendar checks 2027-02-03 (automatic 60-day update) and
+  2027-03-04 (current build 20261204 expires).
