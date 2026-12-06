@@ -188,6 +188,7 @@ section "conf_get parser"
 new_env
 # shellcheck source=../lib/soloist-common.sh
 . "$REPO/lib/soloist-common.sh"
+# shellcheck disable=SC1003  # quoting is test data
 printf '# c\n\n  SPACED = x\nA=1\nA=2\nQ='"'"'it'"'"'\\'"'"''"'"'s'"'"'\nCR=val\r\nTRAIL=  padded  \nEMPTY=\nEQ=a=b\nHASH=a#b\nNOTA=zzz\n' > "$SOLOIST_CONF"
 assert_eq "last assignment wins" 2 "$(conf_get A)"
 assert_eq "quote escape" "it's" "$(conf_get Q)"

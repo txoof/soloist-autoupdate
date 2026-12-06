@@ -204,13 +204,16 @@ KEYVAL='SECRET-KEY-123' dry
 check "key dry-run: no guidance when key given" bash -c "! grep -q 'Premium' '$OUT'"
 
 keytest() { # arg: typed input (printf format); KT_YES=1 for --yes; sets KT_RC, output in $OUT
+    # shellcheck disable=SC2059  # arg is intentionally a printf format
     printf "$1" >"$TMP/tty.txt"
     OUT=$TMP/keyout.txt
     rm -f "$TMP/got.txt"
     (
         # shellcheck source=../install.sh
         . "$ROOT/install.sh"
+        # shellcheck disable=SC2034  # read by the sourced install.sh
         ASSUME_YES=${KT_YES:-0}
+        # shellcheck disable=SC2034  # read by the sourced install.sh
         SOLOIST_TTY=$TMP/tty.txt
         open_input
         obtain_api_key

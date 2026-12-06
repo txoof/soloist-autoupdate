@@ -92,6 +92,7 @@ mkdir -p "$DATA_DIR" "$CACHE_DIR" || {
 }
 
 CHILD=""
+# shellcheck disable=SC2329  # invoked via trap
 forward() {
   if [ -n "$CHILD" ]; then
     kill -TERM "$CHILD" 2>/dev/null

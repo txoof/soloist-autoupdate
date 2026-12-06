@@ -397,7 +397,8 @@ main() {
 
     # Make "systemctl --user" work when run over ssh.
     if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
-        export XDG_RUNTIME_DIR=/run/user/$(id -u)
+        XDG_RUNTIME_DIR=/run/user/$(id -u)
+        export XDG_RUNTIME_DIR
     fi
 
     # ---- 2. packages

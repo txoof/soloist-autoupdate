@@ -9,6 +9,7 @@ ok() { runs=$((runs + 1)); }
 fail() { runs=$((runs + 1)); fails=$((fails + 1)); echo "FAIL: $*"; }
 contains() { case $1 in *"$2"*) ok ;; *) fail "$3: expected '$2' in: $1" ;; esac; }
 lacks() { case $1 in *"$2"*) fail "$3: found '$2' in: $1" ;; *) ok ;; esac; }
+# shellcheck disable=SC2015  # fail only runs when check fails; ok cannot fail
 eq() { [ "$1" = "$2" ] && ok || fail "$3: expected '$2' got '$1'"; }
 
 # Layout: copy soloist-ctl next to a lib dir (real common.sh if present, else a stub, only in $T).

@@ -24,7 +24,7 @@ if ls tests/test_*.py >/dev/null 2>&1; then
     fi
 fi
 
-# shellcheck on shell scripts
+# Lint shell scripts with shellcheck
 if command -v shellcheck >/dev/null 2>&1; then
     files=()
     for f in bin/*; do
@@ -35,7 +35,7 @@ if command -v shellcheck >/dev/null 2>&1; then
         [ -f "$f" ] && files+=("$f")
     done
     echo "--- shellcheck (${#files[@]} files)"
-    if shellcheck -x "${files[@]}"; then pass=$((pass + 1)); else fail=$((fail + 1)); failed+=(shellcheck); fi
+    if shellcheck -x --source-path=SCRIPTDIR "${files[@]}"; then pass=$((pass + 1)); else fail=$((fail + 1)); failed+=(shellcheck); fi
 else
     echo "--- shellcheck not installed: skipped"
     skipped=$((skipped + 1))

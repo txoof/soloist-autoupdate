@@ -67,7 +67,8 @@ CACHE_DIR=${SOLOIST_CACHE_DIR:-$HOME_DIR/.cache/soloist}
 UNIT_DIR=$HOME_DIR/.config/systemd/user
 
 if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
-    export XDG_RUNTIME_DIR=/run/user/$(id -u)
+    XDG_RUNTIME_DIR=/run/user/$(id -u)
+    export XDG_RUNTIME_DIR
 fi
 
 [ "$DRY_RUN" -eq 0 ] || say "DRY RUN: nothing will be changed."

@@ -34,6 +34,7 @@ FAKE
     chmod +x "$FAKES/$c"
 done
 printf '#!/bin/sh\nprintf "install ok installed"\n' >"$FAKES/dpkg-query"
+# shellcheck disable=SC2016  # variable must expand in the fake, not here
 printf '#!/bin/sh\ncat "$FAKE_PWDUMP"\n' >"$FAKES/pw-dump"
 # Fake curl: logs its arguments, copies the local tarball to the --output path.
 cat >"$FAKES/curl" <<'FAKE'
@@ -193,10 +194,13 @@ cenv bash "$ROOT/install.sh" --dry-run --yes --no-squeezelite >"$OUT" 2>&1
 check "SOLOIST_AUTOUPDATE_HOME wins over the old name" grep -q "mkdir -p $TMP/newvar/bin" "$OUT"
 check "no deprecation warning when the new name is set" bash -c "! grep -q 'is deprecated' '$OUT'"
 IE_EXTRA=()
+# shellcheck disable=SC2016  # expands in the child shell
 got=$(env -i HOME="$H" SOLOIST_PI_HOME=/x/old bash -c '. "$1"; echo "$SOLOIST_AUTOUPDATE_HOME"' _ "$ROOT/lib/soloist-common.sh")
 check "common.sh: old variable used as fallback" test "$got" = /x/old
+# shellcheck disable=SC2016  # expands in the child shell
 got=$(env -i HOME="$H" SOLOIST_PI_HOME=/x/old SOLOIST_AUTOUPDATE_HOME=/x/new bash -c '. "$1"; echo "$SOLOIST_AUTOUPDATE_HOME"' _ "$ROOT/lib/soloist-common.sh")
 check "common.sh: new variable wins" test "$got" = /x/new
+# shellcheck disable=SC2016  # expands in the child shell
 got=$(env -i HOME="$H" bash -c '. "$1"; echo "$SOLOIST_AUTOUPDATE_HOME"' _ "$ROOT/lib/soloist-common.sh")
 check "common.sh: default path uses the new name" test "$got" = "$H/.local/share/soloist-autoupdate"
 

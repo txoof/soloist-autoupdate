@@ -109,7 +109,7 @@ new_env
 run "$FETCH"
 assert_eq "archive missing (curl error) -> 6" 6 "$RC"
 new_env
-SOLOIST_TEST_MODE= run "$FETCH"
+SOLOIST_TEST_MODE='' run "$FETCH"
 assert_eq "file:// refused outside test mode -> 5" 5 "$RC"
 new_env
 SOLOIST_BASE_URL="http://example.invalid" run "$FETCH"
@@ -327,7 +327,8 @@ ln -s "$REPO/tests/fakes/agent1_curl" "$T/fakebin/curl"
 ln -s "$REPO/tests/fakes/agent1_getent" "$T/fakebin/getent"
 export FAKE_GETENT_COUNT="$T/getent.count"
 make_archive "$(ver_line 5 5)"
-export FAKE_CURL_FILE="$T/www/soloist_release_$(host_arch_name).tar.gz"
+FAKE_CURL_FILE="$T/www/soloist_release_$(host_arch_name).tar.gz"
+export FAKE_CURL_FILE
 run "$FETCH"
 assert_eq "script payload fails ELF check -> 4" 4 "$RC"
 check "ELF failure mentioned" grep -q 'not an ELF' "$T/out"
@@ -465,7 +466,8 @@ export FAKE_GETENT_COUNT="$T/getent.count"
 export SOLOIST_NET_STEP=1 SOLOIST_NET_WAIT=3
 # only the CDN host is looked up
 make_archive "$(ver_line 5 5)"
-export FAKE_CURL_FILE="$T/www/soloist_release_$(host_arch_name).tar.gz"
+FAKE_CURL_FILE="$T/www/soloist_release_$(host_arch_name).tar.gz"
+export FAKE_CURL_FILE
 export FAKE_GETENT_FAILS=2
 run "$FETCH" --no-restart
 check "getent looked up the CDN host" grep -qx 'hosts soloist-builds.example.test' "$FAKE_GETENT_COUNT.args"

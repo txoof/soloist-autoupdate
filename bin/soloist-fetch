@@ -339,6 +339,7 @@ fi
 # If no date can be found, use today. That is a guess, not a fact, so it is
 # recorded in version.json as build_date_source "fallback" and soloist-update
 # then refreshes on a shorter schedule.
+# shellcheck disable=SC1003  # backslash intended in tr set
 VERSION=$(printf '%s\n' "$VERSION_OUTPUT" | head -n 1 | tr -d '"\\')
 BUILD_DATE=$(build_date_from_version "$VERSION_OUTPUT")
 if [ -n "$BUILD_DATE" ]; then
@@ -354,6 +355,7 @@ INST_VERSION=$(json_get "$VERSION_FILE" version)
 INST_DATE=$(json_get "$VERSION_FILE" build_date)
 INST_SOURCE=$(json_get "$VERSION_FILE" build_date_source)
 if [ -z "$INST_VERSION" ] && [ -x "$BIN" ]; then
+  # shellcheck disable=SC1003  # backslash intended in tr set
   INST_VERSION=$("$BIN" --version 2>/dev/null | head -n 1 | tr -d '"\\')
 fi
 
